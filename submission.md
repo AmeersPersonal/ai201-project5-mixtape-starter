@@ -230,4 +230,99 @@ being exercised.
 
 ---
 
-*(More entries below as I fix the other bugs.)*
+### Issue #4 — I got notified when a friend added my song to a playlist but not when they rated it
+
+**How I reproduced it**
+I used the seeded DB. "Crown Heights Anthem" is shared by simone, so I rated it as nova (a
+different user) via `rate_song` and then read simone's notifications with `get_notifications`.
+The count stayed at 0 before and after — no notification was ever created. As a contrast, the
+seed data already contains a working `song_added_to_playlist` notification for nova, so I knew
+the notification machinery itself worked; it was specifically the rating path that produced
+nothing.
+
+**How I found the root cause**
+This one was about comparing two paths, exactly like the project hint suggested. I opened
+`services/notification_service.py` and read the two functions side by side. `add_to_playlist`
+ends with an explicit block: `if song.shared_by != added_by_user_id:` → `create_notification(...)`
+with type `"song_added_to_playlist"`. Then I read `rate_song` all the way to its `return` — it
+validates the score, creates or updates the `Rating`, commits, and returns. There is simply no
+`create_notification` call anywhere in it. That was the moment it was clear: it's not a typo or a
+wrong argument, an entire step is missing. The rating flow was never wired up to notify the
+sharer at all.
+
+**The root cause**
+`rate_song` persists the rating and returns without ever creating a notification, so the song's
+original sharer is never told their song was rated. The parallel action, `add_to_playlist`, does
+create a notification for the sharer. So the two "someone interacted with your song" flows were
+inconsistent: one notifies, the other silently doesn't. It's an architectural omission — the
+notification step exists for playlist-adds and was simply never added to the rating path.
+
+**My fix and side-effect check**
+I added a notification block to `rate_song`, after the rating is committed, mirroring the one in
+`add_to_playlist`: `if song.shared_by != user_id:` → `create_notification(user_id=song.shared_by,
+notification_type="song_rated", body=f"{rater.username} rated your song '{song.title}' {score} stars.")`.
+The `shared_by != user_id` guard means you don't get notified for rating your own song, which I
+verified — a sharer rating their own song still produces zero notifications. I also confirmed the
+existing rating behavior is untouched: scores are still validated 1–5, a second rating by the same
+user still updates the existing row instead of inserting a duplicate, and the function still
+returns the `Rating`. The full test suite (13 tests) passes.
+
+*Regression test:* I wrote `tests/test_notifications.py` with two tests —
+`test_rating_a_song_notifies_the_sharer` (returned 0 notifications before the fix, 1 after) and
+`test_rating_your_own_song_does_not_notify` (guards against over-notifying). This is the test that
+would have caught the bug before it shipped, since there was no notification test at all before.
+
+---
+
+### Issue #2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it**
+There's no test file for the feed, so I reproduced it directly against the seeded data. The seed
+script creates two kinds of listening events on purpose: "recent" ones from 10–20 minutes ago,
+and "older" ones from 2+ hours ago (its own comments say the recent ones *should* appear in
+"listening now" and the older ones should *not*). I called `get_friends_listening_now` for each
+user and printed how long ago each returned listen was. darius's and kenji's feeds both listed
+nova with a listen from **120 minutes (2 hours) ago** — clearly not "listening now" — right
+alongside people from 10–15 minutes ago.
+
+**How I found the root cause**
+I opened `services/feed_service.py`. The query filters
+`ListeningEvent.listened_at >= cutoff`, where `cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD`,
+and at the top of the file `RECENT_THRESHOLD = timedelta(hours=24)`. That was the tell — a feed
+called "listening *now*" was defining "now" as "any time in the last 24 hours." The function then
+de-duplicates to the most recent event per friend, so a friend whose latest listen was hours ago
+still shows up as long as it was within that 24-hour window. Anyone who listened yesterday evening
+is still inside a 24-hour window this morning, which is exactly the reported symptom.
+
+**The root cause**
+The recency window `RECENT_THRESHOLD` was set to 24 hours. "Friends listening now" is meant to
+show who is actively listening at the moment, but a 24-hour window admits anyone who listened at
+any point in the previous day. So friends from yesterday kept appearing in a feed that should only
+contain people listening right now.
+
+**My fix and side-effect check**
+I changed `RECENT_THRESHOLD` from `timedelta(hours=24)` to `timedelta(minutes=30)`, which matches
+what the seed data treats as "recent" (its recent events are within the last 30 minutes). I
+checked both sides of the boundary after the change: the genuinely recent listeners (10, 15, and
+20 minutes ago) still appear, the 2-hour-old listen no longer does, and a user with no recent
+friends correctly gets an empty feed instead of stale entries. I also confirmed this only affects
+the "listening now" feed — `get_activity_feed` in the same file intentionally ignores recency
+(it's the "recent activity regardless of when" feed), and it doesn't use `RECENT_THRESHOLD`, so
+it's unchanged. Full suite still passes (13 tests).
+
+---
+
+## Summary of fixes
+
+All five issues are fixed, each as its own commit on `bugfix/mixtape`:
+
+| Issue | File | One-line fix |
+|-------|------|--------------|
+| #1 streak resets | `streak_service.py` | removed the `and today.weekday() != 6` guard on the increment |
+| #2 feed shows yesterday | `feed_service.py` | `RECENT_THRESHOLD` 24 hours → 30 minutes |
+| #3 duplicate search results | `search_service.py` | added `.distinct()` to collapse the tag-join rows |
+| #4 no notification on rating | `notification_service.py` | added the missing `create_notification` call to `rate_song` |
+| #5 last playlist song missing | `playlist_service.py` | removed the `[:-1]` slice on the returned list |
+
+Regression test: `tests/test_notifications.py` (written for Issue #4). The repo also ships tests
+that cover Issues #1, #3, and #5 — they failed before my fixes and pass after.
