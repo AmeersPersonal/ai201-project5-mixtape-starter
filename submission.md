@@ -144,4 +144,45 @@ before the bad condition was introduced.
 
 ---
 
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it**
+Same as #1, the repo already had failing tests for this: `test_playlists.py::test_playlist_returns_all_songs`
+and `test_playlist_returns_songs_in_order`. The fixture builds a playlist with 5 songs
+(Track 1–5) at positions 1–5, then calls `get_playlist_songs`. Running the file, the first test
+failed with `len == 4` instead of 5, and the order test showed the returned titles were
+`["Track 1", "Track 2", "Track 3", "Track 4"]` — "Track 5" was just gone. So it's specifically
+the *last* song that disappears, every time, not a random one.
+
+**How I found the root cause**
+The symptom (always the last item, never a middle one) pointed away from the query and toward
+whatever happens to the list at the very end. I opened `services/playlist_service.py` and read
+`get_playlist_songs` top to bottom. The query is fine — it selects all songs joined through
+`playlist_entries` and orders them by `position`, so at that point the list has all 5 in the
+right order. The tell was the return line: `return [song.to_dict() for song in songs[:-1]]`.
+The `[:-1]` slice means "everything except the last element." That one slice is what drops
+Track 5. What made me sure this was the actual cause and not just suspicious: the function's own
+docstring literally says "This function returns all songs in the playlist," which the `[:-1]`
+directly contradicts.
+
+**The root cause**
+The function correctly queried every song in the playlist in position order, but the return
+statement sliced the list with `[:-1]`, which removes the final element before returning. So the
+last song by position was always thrown away. It wasn't a database, join, or ordering problem —
+the data was all there; the code deliberately discarded the last row on the way out.
+
+**My fix and side-effect check**
+I removed the slice so the line reads `return [song.to_dict() for song in songs]`, returning
+the full ordered list the query already produced. I checked both sides of the boundary: a
+5-song playlist now returns all 5 (the two previously-failing tests pass), and an empty playlist
+still returns `[]` — that case actually passed even *with* the bug, because `[][:-1]` is also
+`[]`, and it still passes after. All 3 tests in `test_playlists.py` pass now. The only caller is
+the `/playlists/<id>/songs` route, which just forwards the list and its `count`, so nothing
+downstream depended on the list being one short.
+
+*Regression test:* `test_playlists.py::test_playlist_returns_all_songs` (and
+`test_playlist_returns_songs_in_order`) cover this — both failed before the fix and pass after.
+
+---
+
 *(More entries below as I fix the other bugs.)*
