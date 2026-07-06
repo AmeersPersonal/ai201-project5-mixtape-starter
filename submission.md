@@ -185,4 +185,49 @@ downstream depended on the list being one short.
 
 ---
 
+### Issue #3 — The same song keeps showing up twice in search
+
+**How I reproduced it**
+The repo ships a test for this too: `test_search.py::test_search_no_duplicates_multi_tag_song`.
+The fixture makes three songs — one with no tags, one with a single tag, and one
+("Crown Heights Anthem") with three tags — then searches for it. Before the fix the three-tag
+song came back **three times** instead of once. I also confirmed it against the real seeded DB:
+searching `"a"` returned rows where the songs that carry multiple tags were duplicated. The clue
+that made it click was that the duplication was *conditional* — songs with 0 or 1 tag showed up
+exactly once, only songs with 2+ tags multiplied. So it scaled with tag count, not with anything
+about the search itself.
+
+**How I found the root cause**
+That "duplicates == number of tags" pattern pointed straight at a join. I opened
+`services/search_service.py` and read `search_songs`. The query does
+`.outerjoin(song_tags, Song.id == song_tags.c.song_id)` and then `.all()` with no de-duplication.
+A left join against the `song_tags` association table produces one row per (song, tag) pair, so a
+song with three tags comes back as three rows — and since the function builds one dict per row,
+that's three copies of the same song. I was confident this was the cause and not just a suspect
+because the row count matched the tag count exactly, and because the tags in the output dict
+actually come from the `Song.tags` relationship (`lazy="subquery"`), not from that join — so the
+join wasn't even needed for the data, it was purely inflating the row count.
+
+**The root cause**
+The search query left-joined the `song_tags` table but never called `distinct()`, so the result
+set contained one row per song-tag pairing instead of one row per song. Songs with multiple tags
+were therefore returned once for each tag they had. Songs with zero or one tag produced a single
+row and looked fine, which is why the bug seemed intermittent — it only surfaced on multi-tag
+songs.
+
+**My fix and side-effect check**
+I changed the query's terminal `.all()` to `.distinct()`, so it selects distinct `Song` rows and
+collapses the duplicate join rows back down to one per song. I checked both ends of the range:
+the no-tag and single-tag songs still return exactly once (`test_search_no_duplicates_no_tag_song`
+and `test_search_no_duplicates_single_tag_song`), the multi-tag song now returns once, a normal
+match still returns the song, and a no-match search still returns `[]` — all 5 tests in
+`test_search.py` pass. I also re-ran it against the seeded DB: 13 results, 13 unique IDs, 0
+duplicates, even though 5 of those results have more than one tag, so the de-dup path is really
+being exercised.
+
+*Regression test:* `test_search.py::test_search_no_duplicates_multi_tag_song` covers this exactly
+— it returned 3 copies before the fix and returns 1 after.
+
+---
+
 *(More entries below as I fix the other bugs.)*
